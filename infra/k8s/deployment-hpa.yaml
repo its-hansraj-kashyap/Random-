@@ -1,0 +1,383 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bita-cloud
+  labels:
+    app.kubernetes.io/part-of: bita-cloud-platform
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bita-cloud-config
+  namespace: bita-cloud
+data:
+  NODE_ENV: "production"
+  PORT: "4000"
+  HOST: "0.0.0.0"
+  LOG_LEVEL: "info"
+  SESSION_COOKIE_NAME: "bita_sid"
+  SESSION_TTL_SECONDS: "86400"
+  CORS_ORIGINS: "https://bitacloudinfotech.com"
+  TRUST_PROXY: "1"
+  REQUEST_TIMEOUT_MS: "5000"
+  PG_STATEMENT_TIMEOUT_MS: "4000"
+  CACHE_DEFAULT_TTL_SECONDS: "120"
+  RATE_LIMIT_WINDOW_MS: "60000"
+  RATE_LIMIT_GENERAL_MAX: "120"
+  RATE_LIMIT_AUTH_MAX: "10"
+  RATE_LIMIT_INQUIRY_MAX: "10"
+  WEBHOOK_TIMEOUT_MS: "3000"
+  CIRCUIT_BREAKER_THRESHOLD: "3"
+  CIRCUIT_BREAKER_COOLDOWN_MS: "15000"
+  WORKER_POLL_INTERVAL_MS: "500"
+  JOB_MAX_ATTEMPTS: "3"
+  JOB_BASE_BACKOFF_MS: "250"
+  OTEL_SERVICE_NAME: "bita-cloud-api"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bita-api
+  namespace: bita-cloud
+  labels:
+    app: bita-api
+    app.kubernetes.io/name: bita-api
+    app.kubernetes.io/component: api
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: bita-api
+  template:
+    metadata:
+      labels:
+        app: bita-api
+        app.kubernetes.io/name: bita-api
+        app.kubernetes.io/component: api
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "4000"
+    spec:
+      terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: bita-api
+      containers:
+        - name: api
+          image: ghcr.io/its-hansraj-kashyap/bita-cloud-api:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 4000
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: bita-cloud-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: REDIS_URL
+            - name: SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: SESSION_SECRET
+            - name: WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: WEBHOOK_URL
+                  optional: true
+            - name: WEBHOOK_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: WEBHOOK_API_KEY
+                  optional: true
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: OTEL_EXPORTER_OTLP_ENDPOINT
+                  optional: true
+            - name: SEED_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: SEED_ADMIN_PASSWORD
+                  optional: true
+            - name: SEED_EDITOR_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: SEED_EDITOR_PASSWORD
+                  optional: true
+            - name: SEED_VIEWER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: SEED_VIEWER_PASSWORD
+                  optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "192Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+            successThreshold: 1
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: bita-cloud
+  labels:
+    app: bita-api
+spec:
+  type: ClusterIP
+  selector:
+    app: bita-api
+  ports:
+    - name: http
+      port: 4000
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: bita-api-hpa
+  namespace: bita-cloud
+  labels:
+    app: bita-api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: bita-api
+  minReplicas: 3
+  maxReplicas: 12
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+        - type: Pods
+          value: 2
+          periodSeconds: 30
+      selectPolicy: Max
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 25
+          periodSeconds: 60
+      selectPolicy: Min
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: bita-api-pdb
+  namespace: bita-cloud
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: bita-api
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bita-worker
+  namespace: bita-cloud
+  labels:
+    app: bita-worker
+    app.kubernetes.io/name: bita-worker
+    app.kubernetes.io/component: worker
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: bita-worker
+  template:
+    metadata:
+      labels:
+        app: bita-worker
+        app.kubernetes.io/name: bita-worker
+        app.kubernetes.io/component: worker
+    spec:
+      terminationGracePeriodSeconds: 60
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: ghcr.io/its-hansraj-kashyap/bita-cloud-worker:latest
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef:
+                name: bita-cloud-config
+          env:
+            - name: OTEL_SERVICE_NAME
+              value: "bita-cloud-worker"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: REDIS_URL
+            - name: SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: SESSION_SECRET
+            - name: WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: WEBHOOK_URL
+                  optional: true
+            - name: WEBHOOK_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: WEBHOOK_API_KEY
+                  optional: true
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              valueFrom:
+                secretKeyRef:
+                  name: bita-cloud-secrets
+                  key: OTEL_EXPORTER_OTLP_ENDPOINT
+                  optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "384Mi"
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pgrep -f "node src/worker.js" >/dev/null
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: bita-worker-pdb
+  namespace: bita-cloud
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: bita-worker

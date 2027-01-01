@@ -1,0 +1,142 @@
+# Prometheus Alert Rules for BITA Cloud Info Tech
+# Metric names match server/src/lib/metrics.js exported on GET /metrics.
+#
+# Suggested prometheus.yml scrape_configs block:
+#   scrape_configs:
+#     - job_name: bita-cloud-api
+#       scrape_interval: 15s
+#       metrics_path: /metrics
+#       static_configs:
+#         - targets: ["api:4000"]
+#   rule_files:
+#     - /etc/prometheus/alerts.yml
+
+groups:
+  - name: bita_cloud_api_slo
+    interval: 30s
+    rules:
+      - alert: ApiHighP95Latency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket[5m]))
+          ) > 0.3
+        for: 5m
+        labels:
+          severity: warning
+          service: bita-cloud-api
+          slo: latency
+        annotations:
+          summary: "API p95 latency above 300ms ({{ $value | humanizeDuration }})"
+          description: "The 95th-percentile HTTP request latency has exceeded 300ms for 5 minutes. Inspect slow Postgres queries, cache hit ratio, and upstream timeouts."
+
+      - alert: ApiCriticalP95Latency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket[5m]))
+          ) > 0.75
+        for: 3m
+        labels:
+          severity: critical
+          service: bita-cloud-api
+          slo: latency
+        annotations:
+          summary: "API p95 latency critically high ({{ $value | humanizeDuration }})"
+          description: "The 95th-percentile HTTP request latency exceeded 750ms for 3 minutes. Verify replica saturation, HPA scaling, and DB pool contention."
+
+      - alert: ApiHigh5xxErrorRate
+        expr: |
+          (
+            sum(rate(http_errors_total[5m]))
+            /
+            clamp_min(sum(rate(http_request_duration_seconds_count[5m])), 0.001)
+          ) > 0.01
+        for: 3m
+        labels:
+          severity: critical
+          service: bita-cloud-api
+          slo: availability
+        annotations:
+          summary: "API 5xx error rate exceeds 1% ({{ $value | humanizePercentage }})"
+          description: "More than 1% of API requests returned HTTP 5xx over the last 5 minutes. Check structured pino logs by reqId and consider rolling back the latest release."
+
+      - alert: ApiLowCacheHitRatio
+        expr: cache_hit_ratio < 0.5 and sum(rate(cache_misses_total[10m])) > 1
+        for: 15m
+        labels:
+          severity: info
+          service: bita-cloud-api
+        annotations:
+          summary: "Cache hit ratio dropped below 50% ({{ $value | humanizePercentage }})"
+          description: "Redis cache hit ratio has been under 50% for 15 minutes. Confirm Redis health, TTL settings, and whether cache flush loops are occurring."
+
+  - name: bita_cloud_resilience_and_queues
+    interval: 30s
+    rules:
+      - alert: CircuitBreakerOpen
+        expr: circuit_breaker_state == 2
+        for: 1m
+        labels:
+          severity: critical
+          service: bita-cloud-api
+          component: circuit-breaker
+        annotations:
+          summary: "Circuit breaker '{{ $labels.name }}' is OPEN"
+          description: "Downstream dependency protected by circuit breaker '{{ $labels.name }}' failed repeatedly and tripped OPEN. Fallback path is active; inspect outbound webhook health."
+
+      - alert: CircuitBreakerHalfOpenExtended
+        expr: circuit_breaker_state == 1
+        for: 5m
+        labels:
+          severity: warning
+          service: bita-cloud-api
+          component: circuit-breaker
+        annotations:
+          summary: "Circuit breaker '{{ $labels.name }}' stuck in HALF_OPEN"
+          description: "Circuit breaker '{{ $labels.name }}' has remained HALF_OPEN for 5 minutes."
+
+      - alert: JobQueueBacklogHigh
+        expr: job_queue_depth{status="queued"} > 100
+        for: 10m
+        labels:
+          severity: warning
+          service: bita-cloud-worker
+          component: queue
+        annotations:
+          summary: "Job queue backlog exceeds 100 ({{ $value }} queued)"
+          description: "Background job queue has held more than 100 pending jobs for 10 minutes. Scale worker replicas or investigate slow/retrying jobs."
+
+      - alert: JobQueueDeadLetterNonEmpty
+        expr: job_queue_depth{status="dead"} > 0
+        for: 2m
+        labels:
+          severity: critical
+          service: bita-cloud-worker
+          component: dlq
+        annotations:
+          summary: "Dead-letter queue contains {{ $value }} failed job(s)"
+          description: "One or more background jobs exhausted retry attempts and landed in the DLQ. Inspect GET /api/v1/jobs and worker logs."
+
+  - name: bita_cloud_infrastructure
+    interval: 30s
+    rules:
+      - alert: ContainerRestartLoop
+        expr: increase(kube_pod_container_status_restarts_total{namespace="bita-cloud"}[15m]) > 2
+        for: 2m
+        labels:
+          severity: critical
+          service: bita-cloud-platform
+        annotations:
+          summary: "Container '{{ $labels.container }}' restarted {{ $value }} times in 15m"
+          description: "Pod '{{ $labels.pod }}' in namespace '{{ $labels.namespace }}' is crash-looping. Inspect logs, OOM kills, and readiness probe failures."
+
+      - alert: ApiProcessFrequentRestarts
+        expr: resets(process_uptime_seconds{job="bita-cloud-api"}[15m]) > 2
+        for: 2m
+        labels:
+          severity: critical
+          service: bita-cloud-api
+        annotations:
+          summary: "API process restarted repeatedly ({{ $value }} resets in 15m)"
+          description: "Uptime counter reset more than twice in 15 minutes on instance '{{ $labels.instance }}'. Check container memory limits and uncaught exceptions."

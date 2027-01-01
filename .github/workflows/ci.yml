@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend Build & Pre-compressed Assets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Verify Brotli bundles emitted
+        run: |
+          test -d dist/assets
+          BR_COUNT="$(find dist/assets -name '*.br' | wc -l | tr -d ' ')"
+          echo "Found ${BR_COUNT} pre-compressed .br assets"
+          test "$BR_COUNT" -gt 0
+
+      - name: Security audit (high+)
+        run: npm audit --audit-level=high
+
+  backend:
+    name: Backend Tests & Audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run integration tests
+        env:
+          NODE_ENV: test
+        run: npm test
+
+      - name: Security audit (high+)
+        run: npm audit --audit-level=high
+
+  security-and-infra:
+    name: Secret Scan & Script Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Reject committed .env or private key files
+        run: |
+          if git ls-files | grep -E '(^|/)\.env($|\.(local|prod|production)$)|\.pem$|\.key$'; then
+            echo "ERROR: Secret or private key file is tracked in git!"
+            exit 1
+          fi
+          echo "No forbidden secret files tracked."
+
+      - name: Scan tracked source for leaked secrets
+        run: |
+          PATTERN='(AKIA[0-9A-Z]{16}|sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{36}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)'
+          if git grep -nEI "$PATTERN" -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Potential hardcoded secret detected!"
+            exit 1
+          fi
+          echo "Secret pattern scan clean."
+
+      - name: Validate shell scripts
+        run: bash -n scripts/*.sh
+
+      - name: Validate Compose, Kubernetes, Prometheus & Workflow YAML syntax
+        run: |
+          ruby -ryaml -e '
+          files = %w[docker-compose.yml infra/k8s/deployment-hpa.yaml infra/monitoring/alerts.yml] + Dir.glob(".github/workflows/*.yml")
+          files.each do |f|
+            YAML.load_stream(File.read(f))
+            puts "YAML OK: #{f}"
+          end
+          '
